@@ -25,6 +25,21 @@ FROM ${BASE_IMAGE} AS toolchain
 
 ARG LLVM_VERSION=22
 
+# Exact package versions of the compilers. pace-cc keys every cache entry on the
+# compiler it fronts, so a seed warmed against one patch release does not hit
+# under another, and an unpinned nightly rebuild would pick up a new release and
+# silently re-key every seed (including the ones warmed on a developer machine).
+# apt keeps only the newest version of a package in its index: when upstream
+# publishes a newer one, the build fails below with "Version ... was not found"
+# instead of shipping a different compiler. To bump, read the new versions from
+# `docker run --rm <image> sh -c 'apt-get update -q && apt-cache policy clang-22
+# gcc-14 gcc-15'`, set them here, publish, and warm the locally warmed projects
+# against the new image: the publish job warns about every seed whose toolchain
+# label no longer matches the image's.
+ARG CLANG_PKG_VERSION="1:22.1.8~++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80"
+ARG GCC14_PKG_VERSION="14.2.0-4ubuntu2~24.04.1"
+ARG GCC15_PKG_VERSION="15.2.0-14ubuntu1~24~ppa1"
+
 RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -35,8 +50,8 @@ RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries \
         curl \
         file \
         gawk \
-        g++-14 \
-        gcc-14 \
+        g++-14="${GCC14_PKG_VERSION}" \
+        gcc-14="${GCC14_PKG_VERSION}" \
         git \
         gpg \
         iproute2 \
@@ -86,13 +101,17 @@ RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries \
     && chmod +x llvm.sh \
     && ./llvm.sh ${LLVM_VERSION} \
     && apt-get install -y --no-install-recommends \
-        clang-${LLVM_VERSION} \
-        clang-tidy-${LLVM_VERSION} \
-        llvm-${LLVM_VERSION} \
+        clang-${LLVM_VERSION}="${CLANG_PKG_VERSION}" \
+        clang-tidy-${LLVM_VERSION}="${CLANG_PKG_VERSION}" \
+        llvm-${LLVM_VERSION}="${CLANG_PKG_VERSION}" \
     && rm llvm.sh \
     && add-apt-repository -y ppa:ubuntu-toolchain-r/test \
     && apt-get update \
-    && apt-get install -y --no-install-recommends gcc-15 g++-15 \
+    && apt-get install -y --no-install-recommends gcc-15="${GCC15_PKG_VERSION}" g++-15="${GCC15_PKG_VERSION}" \
+    && for pkg in clang-${LLVM_VERSION}:"${CLANG_PKG_VERSION}" gcc-14:"${GCC14_PKG_VERSION}" gcc-15:"${GCC15_PKG_VERSION}"; do \
+        test "$(dpkg-query -W -f='${Version}' "${pkg%%:*}")" = "${pkg#*:}" \
+            || { echo "${pkg%%:*} is not the pinned ${pkg#*:}"; exit 1; }; \
+    done \
     && test -d /usr/lib/gcc/x86_64-linux-gnu/14 \
     && for driver in clang clang++; do \
         printf -- '--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/14\n' \

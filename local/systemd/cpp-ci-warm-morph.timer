@@ -1,0 +1,12 @@
+[Unit]
+Description=Nightly warm-up of morph's compile-cache seed
+
+[Timer]
+# The publish workflow runs at 02:23 UTC and assembles the latest pushed morph
+# seeds into the image; this finishes well before when it takes under two hours.
+OnCalendar=*-*-* 00:30:00 UTC
+# A night the machine was off is made up at the next boot or login.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

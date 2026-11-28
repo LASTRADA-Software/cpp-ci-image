@@ -17,18 +17,8 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/lastrada-software/cpp-ci
-  SEED_IMAGE_PREFIX: ghcr.io/lastrada-software/cpp-ci-seed-pace
-  # Where pace's own CI checks pace out: its $GITHUB_WORKSPACE on a hosted
-  # runner. The warm-up builds at exactly this path, because two things in a
-  # pace compile depend on it and pace-cc cannot map either away:
-  #  - tests/CheckoutPaths.hpp spells the checkout path, and 21 gcc-release
-  #    test units include it;
-  #  - CMake names the object of a source outside its target's directory (zstd,
-  #    lz4, catch2's main) by a path relative to the top-level source tree only
-  #    when the source is inside it, and by its absolute path otherwise. pace CI
-  #    keeps CPM's source cache inside the checkout, so the warm-up must too.
-  # Warmed elsewhere, those 43 units missed on every CI run.
-  PACE_CI_WORKSPACE: /home/runner/work/pace/pace
+  # A seed image is <SEED_IMAGE_PREFIX>-<project>-<group>.
+  SEED_IMAGE_PREFIX: ghcr.io/lastrada-software/cpp-ci-seed
 
 jobs:
   # Resolve immutable inputs and the warm-up groups. Pull requests build and
@@ -39,7 +29,8 @@ jobs:
       base_image: ${{ steps.inputs.outputs.base_image }}
       pace_ref: ${{ steps.inputs.outputs.pace_ref }}
       publish: ${{ steps.inputs.outputs.publish }}
-      groups: ${{ steps.inputs.outputs.groups }}
+      warm_matrix: ${{ steps.inputs.outputs.warm_matrix }}
+      seeds: ${{ steps.inputs.outputs.seeds }}
     steps:
       - uses: actions/checkout@v4
 
@@ -60,13 +51,26 @@ jobs:
             echo "attempt $attempt failed:"; printf '%s\n' "$out"; sleep 15
           done
           test -n "$base_digest"
-          pace_ref="$(git ls-remote https://github.com/LASTRADA-Software/pace.git refs/heads/master | awk '{print $1}')"
-          test -n "$pace_ref"
-          groups="$(jq -c '[.projects[] | select(.name=="pace") | .groups[].name]' warm-targets.json)"
+          # The commit each project that is warmed here is built at: its
+          # default branch's head.
+          refs='{}'
+          while IFS=$'\t' read -r name repo; do
+            ref="$(git ls-remote "https://github.com/${repo}.git" HEAD | awk '{print $1}')"
+            test -n "$ref"
+            refs="$(jq -c --arg n "$name" --arg r "$ref" '.[$n] = $r' <<<"$refs")"
+          done < <(jq -r '.projects[] | select(.warm=="ci") | [.name, .repo] | @tsv' warm-targets.json)
+          # pace-cc and pace-kv in the image are built from pace's head too.
+          pace_ref="$(jq -er '.pace' <<<"$refs")"
+          # One warm job per group of each project warmed in CI.
+          warm_matrix="$(jq -c --argjson refs "$refs" '[.projects[] | select(.warm=="ci") | . as $p | .groups[]
+              | {project: $p.name, group: .name, repo: $p.repo, ci_workspace: $p.ci_workspace, ref: $refs[$p.name]}]' warm-targets.json)"
+          # Every group of every project is assembled into the image, whoever warms it.
+          seeds="$(jq -c '[.projects[] | . as $p | .groups[] | {project: $p.name, group: .name, warm: $p.warm}]' warm-targets.json)"
           {
             echo "base_image=ubuntu:24.04@${base_digest}"
             echo "pace_ref=${pace_ref}"
-            echo "groups=${groups}"
+            echo "warm_matrix=${warm_matrix}"
+            echo "seeds=${seeds}"
             if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
               echo "publish=false"
             else
@@ -180,10 +184,12 @@ jobs:
         shell: bash
         run: docker push "${IMAGE}:${GITHUB_SHA}-base"
 
-  # Warm one group of pace's presets. The groups run in parallel, each into its own
-  # store. Each job starts from the previous published seed for its group, so only
-  # translation units whose inputs changed are recompiled. Any failing build fails
-  # its group, and no candidate seed is pushed for it.
+  # Warm one group of one project's presets, for each project warmed in CI (a
+  # project with "warm": "local" is warmed by scripts/warm-local.sh instead). The
+  # groups run in parallel, each into its own store. Each job starts from the
+  # previous published seed for its group, so only translation units whose inputs
+  # changed are recompiled. Any failing build fails its group, and no candidate
+  # seed is pushed for it.
   warm:
     needs: [resolve, build]
     if: needs.resolve.outputs.publish == 'true'
@@ -192,10 +198,25 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        group: ${{ fromJSON(needs.resolve.outputs.groups) }}
+        include: ${{ fromJSON(needs.resolve.outputs.warm_matrix) }}
     permissions:
       contents: read
       packages: write
+    env:
+      PROJECT: ${{ matrix.project }}
+      GROUP: ${{ matrix.group }}
+      # Where the project's own CI checks it out: its $GITHUB_WORKSPACE on a
+      # hosted runner. The warm-up builds at exactly this path, because things
+      # in a build depend on it and pace-cc cannot map them away. For pace:
+      #  - tests/CheckoutPaths.hpp spells the checkout path, and 21 gcc-release
+      #    test units include it;
+      #  - CMake names the object of a source outside its target's directory
+      #    (zstd, lz4, catch2's main) by a path relative to the top-level source
+      #    tree only when the source is inside it, and by its absolute path
+      #    otherwise. pace CI keeps CPM's source cache inside the checkout, so
+      #    the warm-up must too.
+      # Warmed elsewhere, those 43 units missed on every CI run.
+      CI_WORKSPACE: ${{ matrix.ci_workspace }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -205,12 +226,12 @@ jobs:
       # host, so the cache keys see the same layout as the warm-up.
       - uses: actions/checkout@v4
         with:
-          repository: LASTRADA-Software/pace
-          ref: ${{ needs.resolve.outputs.pace_ref }}
-          path: pace-src
-          # Full history, as pace's CI checks out: the version comes from
-          # `git describe`, and Pace/Core/Version.hpp spells its triple, which
-          # some 60 units include. A shallow clone falls back to 0.0.0, so
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+          path: project-src
+          # Full history, as the projects' CI checks out: pace takes its version
+          # from `git describe`, and Pace/Core/Version.hpp spells its triple,
+          # which some 60 units include. A shallow clone falls back to 0.0.0, so
           # those units were warmed under keys CI never asks for. The warm-up
           # container runs as root on this runner-owned checkout, so it also
           # marks the checkout a git safe.directory; without that, git refuses
@@ -218,14 +239,14 @@ jobs:
           fetch-depth: 0
 
       # actions/checkout only writes under $GITHUB_WORKSPACE, so move the
-      # checkout to the path pace's CI builds at (see PACE_CI_WORKSPACE).
-      - name: Place pace at its CI path
+      # checkout to the path the project's CI builds at (see CI_WORKSPACE).
+      - name: Place the project at its CI path
         shell: bash
         run: |
           set -euo pipefail
-          test ! -e "$PACE_CI_WORKSPACE" || { echo "::error::$PACE_CI_WORKSPACE already exists"; exit 1; }
-          mkdir -p "$(dirname "$PACE_CI_WORKSPACE")"
-          mv "$GITHUB_WORKSPACE/pace-src" "$PACE_CI_WORKSPACE"
+          test ! -e "$CI_WORKSPACE" || { echo "::error::$CI_WORKSPACE already exists"; exit 1; }
+          mkdir -p "$(dirname "$CI_WORKSPACE")"
+          mv "$GITHUB_WORKSPACE/project-src" "$CI_WORKSPACE"
 
       - uses: docker/login-action@v3
         with:
@@ -237,127 +258,80 @@ jobs:
         shell: bash
         run: docker pull "${IMAGE}:${GITHUB_SHA}-base"
 
-      # pace's configure downloads the CPM bootstrap from a GitHub release asset,
-      # and that endpoint returns 5xx often enough to fail whole groups. Fetch it
-      # here instead, into the CPM source cache inside the checkout, where pace's
-      # CI keeps it too (CPM_SOURCE_CACHE); CMake skips its own download when the file is
-      # already present with the expected hash. If the release asset stays
-      # unavailable, rebuild it from the git tag the way CPM's release workflow
-      # does (substitute the version). pace's pinned hash is checked either way.
-      - name: Prefetch CPM bootstrap
+      # A project's own preparation of its checkout (scripts/projects/<name>/prepare.sh),
+      # when it has one. pace's fetches the CPM bootstrap.
+      - name: Prepare the project checkout
         shell: bash
         run: |
           set -euo pipefail
-          cpm="$PACE_CI_WORKSPACE/cmake/CPM.cmake"
-          version="$(sed -n 's/^set(CPM_DOWNLOAD_VERSION \([^)]*\))/\1/p' "$cpm")"
-          hash="$(sed -n 's/^set(CPM_HASH_SUM "\([0-9a-f]*\)")/\1/p' "$cpm")"
-          test -n "$version" && test -n "$hash"
-          dest="$PACE_CI_WORKSPACE/.cache/CPM/cpm/CPM_${version}.cmake"
-          mkdir -p "$(dirname "$dest")"
-          verify() { echo "${hash}  ${dest}" | sha256sum -c --status -; }
-          if curl -fsSL --retry 4 --retry-all-errors --retry-delay 10 --retry-max-time 180 \
-               -o "$dest" \
-               "https://github.com/cpm-cmake/CPM.cmake/releases/download/v${version}/CPM.cmake" \
-             && verify; then
-            echo "CPM ${version} bootstrap fetched from the release asset"
+          hook="cpp-ci-image/scripts/projects/${PROJECT}/prepare.sh"
+          if [ -x "$hook" ]; then
+            WORKSPACE="$CI_WORKSPACE" "$hook"
           else
-            echo "::warning::CPM release asset unavailable; rebuilding it from tag v${version}"
-            src="$RUNNER_TEMP/cpm-src"
-            rm -rf "$src"
-            for attempt in 1 2 3; do
-              git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v${version}" \
-                https://github.com/cpm-cmake/CPM.cmake.git "$src" && break
-              rm -rf "$src"; sleep $((attempt * 15))
-            done
-            sed "s/1\.0\.0-development-version/${version}/g" "$src/cmake/CPM.cmake" > "$dest"
-            verify || { echo "::error::rebuilt CPM bootstrap does not match pace's hash"; exit 1; }
+            echo "no preparation for ${PROJECT}"
           fi
 
       - name: Fetch previous seed for this group
         id: previous
         shell: bash
-        env:
-          GROUP: ${{ matrix.group }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/warm"
           mkdir -p "$work"
-          prev="${SEED_IMAGE_PREFIX}-${GROUP}:latest"
-          if docker pull "$prev" >/dev/null 2>&1; then
-            cid="$(docker create "$prev" /cache-copy)"
-            docker cp "$cid:/cache.cow" "$work/previous.cow"
-            docker rm "$cid" >/dev/null
-            echo "found previous seed: $(stat -c %s "$work/previous.cow") bytes"
+          if cpp-ci-image/scripts/fetch-previous-seed.sh "${SEED_IMAGE_PREFIX}-${PROJECT}-${GROUP}:latest" "$work/previous.cow"; then
             echo "seed=$work/previous.cow" >> "$GITHUB_OUTPUT"
           else
-            echo "no previous seed for $GROUP; starting empty"
+            echo "no previous seed for ${PROJECT}/${GROUP}; starting empty"
             echo "seed=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Warm pace group
+      - name: Warm the group
         shell: bash
         env:
-          GROUP: ${{ matrix.group }}
           SEED: ${{ steps.previous.outputs.seed }}
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/warm"
-          src="$PACE_CI_WORKSPACE"
-          manifest="cpp-ci-image/warm-targets.json"
-          jq -r --arg g "$GROUP" '.projects[] | select(.name=="pace") | .groups[] | select(.name==$g)
-              | .presets[] | [.name, (.configure_args | join(" "))] | @tsv' "$manifest" > "$work/presets.tsv"
-          cat "$work/presets.tsv"
           seed_args=()
           if [ -n "$SEED" ]; then
-            cp "$SEED" "$work/seed-in.cow"
-            seed_args=(-e SEED_STORE=/warm/seed-in.cow)
+            seed_args=(--seed "$SEED")
           fi
-          mkdir -p "$work/out"
-          docker run --rm \
-            -v "$src:$src" \
-            -v "$work:/warm" \
-            -v "$GITHUB_WORKSPACE/cpp-ci-image/scripts:/scripts:ro" \
-            -e WORKSPACE="$src" \
-            -e CPM_SOURCE_CACHE="$src/.cache/CPM" \
-            -e GIT_CONFIG_COUNT=1 \
-            -e GIT_CONFIG_KEY_0=safe.directory \
-            -e GIT_CONFIG_VALUE_0="$src" \
-            -e STORE=/warm/out/cache.cow \
-            -e PRESETS_FILE=/warm/presets.tsv \
-            -e WARM_MAX_DISK="${WARM_MAX_DISK:-4g}" \
-            "${seed_args[@]}" \
-            -w "$src" \
-            "${IMAGE}:${GITHUB_SHA}-base" \
-            bash /scripts/warm-project.sh
-          ls -l "$work/out/cache.cow"
+          cpp-ci-image/scripts/run-warm-container.sh \
+            --image "${IMAGE}:${GITHUB_SHA}-base" \
+            --project "$PROJECT" --group "$GROUP" \
+            --src "$CI_WORKSPACE" --work "$RUNNER_TEMP/warm" \
+            "${seed_args[@]}"
 
       # When every compile hit, the store comes out byte-identical to the previous
-      # seed. Re-tag the previous seed image instead of building a new one, so its
-      # layer digest stays the same and nothing is uploaded again downstream.
+      # seed. The seed image is then the previous one plus labels, so its layer
+      # digest stays the same and nothing is uploaded again downstream.
       - name: Push candidate seed for this group
         shell: bash
         env:
-          GROUP: ${{ matrix.group }}
           SEED: ${{ steps.previous.outputs.seed }}
+          PROJECT_REF: ${{ matrix.ref }}
         run: |
           set -euo pipefail
-          img="${SEED_IMAGE_PREFIX}-${GROUP}"
-          out="$RUNNER_TEMP/warm/out/cache.cow"
-          if [ -n "$SEED" ] && cmp -s "$SEED" "$out"; then
-            echo "store unchanged; re-tagging the previous seed"
-            docker tag "${img}:latest" "${img}:${GITHUB_SHA}"
-          else
-            ctx="$RUNNER_TEMP/seed-ctx-$GROUP"
-            mkdir -p "$ctx"
-            cp "$out" "$ctx/cache.cow"
-            printf 'FROM scratch\nCOPY cache.cow /cache.cow\n' > "$ctx/Dockerfile"
-            docker build -t "${img}:${GITHUB_SHA}" "$ctx"
+          img="${SEED_IMAGE_PREFIX}-${PROJECT}-${GROUP}"
+          previous=()
+          if [ -n "$SEED" ]; then
+            previous=(--previous "$SEED" --previous-image "${img}:latest")
           fi
+          cpp-ci-image/scripts/build-seed-image.sh \
+            --tag "${img}:${GITHUB_SHA}" \
+            --store "$RUNNER_TEMP/warm/out/cache.cow" \
+            --base-image "${IMAGE}:${GITHUB_SHA}-base" \
+            --project-ref "$PROJECT_REF" \
+            "${previous[@]}"
           docker push "${img}:${GITHUB_SHA}"
 
   # Layer the group seeds on top of the <sha>-base image, smoke-test them with that
   # image's pace-kv, and push. Runs only after every warm-up group succeeded, so a
   # failed group keeps the previous image, with its previous seeds, as `latest`.
+  #
+  # A seed of a project warmed locally is the latest one its warm-up pushed. It
+  # is optional: a group with none yet, or one that this image's pace-kv cannot
+  # open, is left out with a warning, and a seed warmed under another toolchain
+  # than this image's draws a warning too, since it will not hit.
   #
   # The base layers are already in the registry, and each group is its own layer,
   # so a push uploads only the groups whose store changed. buildkit pushes straight
@@ -370,6 +344,8 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -381,39 +357,70 @@ jobs:
       - name: Assemble seed context from candidate group seeds
         shell: bash
         env:
-          GROUPS: ${{ needs.resolve.outputs.groups }}
+          SEEDS: ${{ needs.resolve.outputs.seeds }}
         run: |
           set -euo pipefail
           ctx="$RUNNER_TEMP/seed-ctx"
-          mkdir -p "$ctx/pace"
+          mkdir -p "$ctx"
           {
             echo 'ARG BASE'
             echo 'FROM ${BASE}'
           } > "$ctx/Dockerfile"
-          for group in $(jq -r '.[]' <<<"$GROUPS"); do
-            img="${SEED_IMAGE_PREFIX}-${group}:${GITHUB_SHA}"
-            docker pull "$img"
-            cid="$(docker create "$img" /cache-copy)"
-            docker cp "$cid:/cache.cow" "$ctx/pace/${group}.cow"
+          : > "$RUNNER_TEMP/local-seeds"
+          listing="$(scripts/toolchain-fingerprint.sh "${IMAGE}:${GITHUB_SHA}-base")"
+          echo "$listing"
+          base_fp="$(sed -n 's/^toolchain-sha256: //p' <<<"$listing")"
+          test -n "$base_fp"
+          while IFS=$'\t' read -r project group warm; do
+            img="${SEED_IMAGE_PREFIX}-${project}-${group}"
+            if [ "$warm" = "ci" ]; then
+              tag="$GITHUB_SHA"
+              docker pull "${img}:${tag}"
+            else
+              tag="latest"
+              if ! err="$(docker pull "${img}:${tag}" 2>&1 >/dev/null)"; then
+                echo "::warning::no ${project}/${group} seed available (${err}); assembling without it"
+                continue
+              fi
+              echo "${project}/${group}" >> "$RUNNER_TEMP/local-seeds"
+            fi
+            seed_fp="$(docker image inspect --format '{{index .Config.Labels "org.lastrada.seed.toolchain"}}' "${img}:${tag}")"
+            if [ -z "$seed_fp" ]; then
+              echo "::warning::${project}/${group} seed carries no toolchain label; it may not hit under this image's compilers"
+            elif [ "$seed_fp" != "$base_fp" ]; then
+              echo "::warning::${project}/${group} seed was warmed under toolchain ${seed_fp}, this image has ${base_fp}; it will not hit until it is warmed again"
+            fi
+            mkdir -p "$ctx/${project}"
+            cid="$(docker create "${img}:${tag}" /cache-copy)"
+            docker cp "$cid:/cache.cow" "$ctx/${project}/${group}.cow"
             docker rm "$cid" >/dev/null
-            docker rmi "$img" >/dev/null
-            echo "COPY pace/${group}.cow /opt/pace/seed-cache/pace/${group}.cow" >> "$ctx/Dockerfile"
-          done
-          ls -l "$ctx/pace"
+            docker rmi "${img}:${tag}" >/dev/null
+            echo "COPY ${project}/${group}.cow /opt/pace/seed-cache/${project}/${group}.cow" >> "$ctx/Dockerfile"
+          done < <(jq -r '.[] | [.project, .group, .warm] | @tsv' <<<"$SEEDS")
+          ls -lR "$ctx"
           cat "$ctx/Dockerfile"
 
       # Each seed must open with the pace-kv it ships beside, which is the base
-      # image's. Open a copy, so the shipped store is not modified.
+      # image's. Open a copy, so the shipped store is not modified. A store of a
+      # locally warmed project that does not open (a storage format change since
+      # it was warmed) is rejected and dropped from the image; one of a project
+      # warmed here fails the publish.
       - name: Smoke test seeds
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm -v "$RUNNER_TEMP/seed-ctx/pace:/seeds:ro" "${IMAGE}:${GITHUB_SHA}-base" \
+          ctx="$RUNNER_TEMP/seed-ctx"
+          out="$RUNNER_TEMP/seed-rejected"
+          mkdir -p "$out"
+          : > "$out/rejected"
+          docker run --rm -v "$ctx:/seeds:ro" -v "$out:/out" \
+            -v "$RUNNER_TEMP/local-seeds:/local-seeds:ro" "${IMAGE}:${GITHUB_SHA}-base" \
             bash -euo pipefail -c '
             shopt -s nullglob
-            stores=(/seeds/*.cow)
+            stores=(/seeds/*/*.cow)
             test "${#stores[@]}" -gt 0
             for store in "${stores[@]}"; do
+              rel="${store#/seeds/}"
               cp "$store" /tmp/seed-check.cow
               port=6675
               pace-kv --bind=127.0.0.1 --port=$port --storage=/tmp/seed-check.cow \
@@ -423,11 +430,23 @@ jobs:
                 if (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then break; fi
                 sleep 0.2
               done
-              kill -0 "$KV" || { echo "seed $store did not open"; exit 1; }
-              kill -TERM "$KV"; wait "$KV" || true
+              if kill -0 "$KV"; then
+                kill -TERM "$KV"; wait "$KV" || true
+              elif grep -qx "${rel%.cow}" /local-seeds; then
+                echo "::warning::seed $rel did not open with this image'"'"'s pace-kv; leaving it out"
+                echo "$rel" >> /out/rejected
+              else
+                echo "seed $store did not open"; exit 1
+              fi
               rm -f /tmp/seed-check.cow
             done
           '
+          while read -r rel; do
+            [ -n "$rel" ] || continue
+            rm "$ctx/$rel"
+            sed -i "\\#^COPY ${rel} #d" "$ctx/Dockerfile"
+          done < "$out/rejected"
+          cat "$ctx/Dockerfile"
 
       - uses: docker/build-push-action@v6
         with:
@@ -446,17 +465,18 @@ jobs:
           cache-to: type=inline
 
       # Promote on master only: the published group seeds become the starting
-      # point for the next warm-up. Branch runs never move `latest`.
+      # point for the next warm-up. Branch runs never move `latest`. Seeds of a
+      # locally warmed project are not promoted here; their warm-up owns them.
       - name: Promote seeds and image to latest
         if: github.ref == 'refs/heads/master'
         shell: bash
         env:
-          GROUPS: ${{ needs.resolve.outputs.groups }}
+          SEEDS: ${{ needs.resolve.outputs.seeds }}
         run: |
           set -euo pipefail
           docker buildx imagetools create --tag "${IMAGE}:latest" "${IMAGE}:${GITHUB_SHA}"
-          for group in $(jq -r '.[]' <<<"$GROUPS"); do
+          while IFS=$'\t' read -r project group; do
             docker buildx imagetools create \
-              --tag "${SEED_IMAGE_PREFIX}-${group}:latest" \
-              "${SEED_IMAGE_PREFIX}-${group}:${GITHUB_SHA}"
-          done
+              --tag "${SEED_IMAGE_PREFIX}-${project}-${group}:latest" \
+              "${SEED_IMAGE_PREFIX}-${project}-${group}:${GITHUB_SHA}"
+          done < <(jq -r '.[] | select(.warm=="ci") | [.project, .group] | @tsv' <<<"$SEEDS")
