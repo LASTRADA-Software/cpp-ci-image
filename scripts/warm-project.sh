@@ -21,6 +21,11 @@
 #   SEED_STORE    previous store to start from
 #   WARM_MAX_DISK on-disk cap for the store (default 4g). The cap evicts the
 #                 least recently used entries, so a reused store stays bounded.
+#   WARM_JOBS     parallel compile jobs (default: nproc)
+#   WARM_FORBID_CONFIGURE_PATTERN
+#                 extended regex; a configure whose output matches it fails the
+#                 warm-up (the project's marker for a build that cannot be
+#                 keyed like its CI, such as a fallback version string)
 set -euo pipefail
 
 : "${WORKSPACE:?WORKSPACE is required}"
@@ -28,6 +33,8 @@ set -euo pipefail
 : "${PRESETS_FILE:?PRESETS_FILE is required}"
 SEED_STORE="${SEED_STORE:-}"
 WARM_MAX_DISK="${WARM_MAX_DISK:-4g}"
+WARM_JOBS="${WARM_JOBS:-$(nproc)}"
+WARM_FORBID_CONFIGURE_PATTERN="${WARM_FORBID_CONFIGURE_PATTERN:-}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PORT="${WARM_PORT:-6674}"
 LOGDIR="$(dirname "$STORE")"
@@ -110,6 +117,13 @@ while IFS=$'\t' read -r -u 3 preset preset_args; do
     read -r -a extra_args <<<"${preset_args:-}"
     binary_rel="$(python3 "$HERE/resolve-binary-dir.py" "$WORKSPACE/CMakePresets.json" "$preset")"
     export PACE_BINARY_DIR="$WORKSPACE/$binary_rel"
+    # A reused checkout may hold a build tree configured with other flags, and
+    # CMake keeps the cache variables of the earlier configure. Configure from
+    # nothing, so the preset gets exactly its configure_args.
+    case "$PACE_BINARY_DIR" in
+        "$WORKSPACE"/?*) rm -rf "$PACE_BINARY_DIR" ;;
+        *) echo "::error::binary dir $PACE_BINARY_DIR is outside $WORKSPACE" >&2; exit 1 ;;
+    esac
     echo "::group::configure $preset"
     configure_log="$LOGDIR/configure-$preset.log"
     # Configure downloads dependencies (the CPM bootstrap, CPM packages) from
@@ -152,15 +166,15 @@ while IFS=$'\t' read -r -u 3 preset preset_args; do
     fi
     cat "$configure_log"
     echo "::endgroup::"
-    # pace spells its version in a header many units include. A warm-up that
-    # could not read it from git (a shallow clone, or git refusing the checkout)
-    # caches every one of them under a key CI never computes.
-    if grep -q "\[Version\] string: 0\.0\.0-unknown" "$configure_log"; then
-        echo "::error::$preset configured with the fallback version 0.0.0-unknown; git describe did not answer in $WORKSPACE" >&2
+    # A warm-up that configured in a state its CI never does (for pace, a
+    # version that fell back to 0.0.0-unknown because git could not describe the
+    # checkout) caches many units under keys CI never computes.
+    if [ -n "$WARM_FORBID_CONFIGURE_PATTERN" ] && grep -qE "$WARM_FORBID_CONFIGURE_PATTERN" "$configure_log"; then
+        echo "::error::$preset configure output matches /$WARM_FORBID_CONFIGURE_PATTERN/ in $WORKSPACE" >&2
         exit 1
     fi
     echo "::group::build $preset"
-    if ! cmake --build "$PACE_BINARY_DIR" -j"$(nproc)"; then
+    if ! cmake --build "$PACE_BINARY_DIR" -j"$WARM_JOBS"; then
         echo "::error::build failed for $preset; pace-kv log follows" >&2
         cat "$LOGDIR/pace-kv.log" >&2 || true
         exit 1

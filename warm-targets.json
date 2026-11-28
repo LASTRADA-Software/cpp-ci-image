@@ -1,9 +1,13 @@
 {
-  "_comment": "Presets warmed into the compile-cache seed. Only pace is onboarded; see README. Windows presets are out of scope (Linux-only image). Coverage presets are excluded: pace-cc binds coverage objects to the checkout root. Each group is warmed by its own parallel job into its own store; a group's store is one file of the seed (pace/<group>.cow). A preset's configure_args must match the flags pace's .github/workflows/build.yml configures that preset with: a flag that changes a compile definition (PACE_ENABLE_TLS does, for every translation unit) changes every cache key, so a seed warmed without it never hits.",
+  "_comment": "Presets warmed into the compile-cache seed, per project. A project declares its repo, the path its own CI checks it out at (ci_workspace: the warm-up builds at exactly that path), and how it is warmed: \"ci\" runs in publish.yml's warm jobs, \"local\" is warmed on a developer machine by scripts/warm-local.sh and only assembled by publish.yml. cpm_source_cache is the CPM source cache, relative to the checkout, as the project's CI keeps it. forbid_configure_pattern (optional) is a regex that fails the warm-up when the configure output matches it. Windows presets are out of scope (Linux-only image). Coverage presets are excluded: pace-cc binds coverage objects to the checkout root. Each group is warmed into its own store; a group's store is one file of the seed (<project>/<group>.cow). A preset's configure_args must match the flags the project's CI configures that preset with, because a flag that changes a compile definition changes every cache key, so a seed warmed without it never hits.",
   "projects": [
     {
       "name": "pace",
       "repo": "LASTRADA-Software/pace",
+      "ci_workspace": "/home/runner/work/pace/pace",
+      "warm": "ci",
+      "cpm_source_cache": ".cache/CPM",
+      "forbid_configure_pattern": "\\[Version\\] string: 0\\.0\\.0-unknown",
       "groups": [
         {
           "name": "gcc",
