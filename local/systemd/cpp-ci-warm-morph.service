@@ -1,0 +1,14 @@
+[Unit]
+Description=Warm morph's compile-cache seed and push it to the cpp-ci seed registry
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# Assumes this repository is cloned at ~/repo/cpp-ci-image; point ExecStart at
+# the real clone with `systemctl --user edit cpp-ci-warm-morph.service`.
+ExecStart=%h/repo/cpp-ci-image/scripts/warm-local.sh morph --push
+# A warm-up that starts from scratch takes hours.
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=idle
