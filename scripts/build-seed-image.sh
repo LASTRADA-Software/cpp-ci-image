@@ -42,7 +42,10 @@ base_id="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigest
 
 ctx="$(mktemp -d)"
 trap 'rm -rf "$ctx"' EXIT
-labels="LABEL org.lastrada.seed.toolchain=\"$fingerprint\" org.lastrada.seed.base-image=\"$base_id\""
+# The source label links a seed package to this repository the first time it is pushed, so the publish job's own
+# token can read it. A seed pushed from a developer machine is otherwise linked to nothing, and that job is refused.
+labels="LABEL org.opencontainers.image.source=\"https://github.com/LASTRADA-Software/cpp-ci-image\""
+labels+=" org.lastrada.seed.toolchain=\"$fingerprint\" org.lastrada.seed.base-image=\"$base_id\""
 if [ -n "$ref" ]; then
     labels+=" org.lastrada.seed.project-ref=\"$ref\""
 fi
